@@ -71,7 +71,10 @@ jobs:
         env:
           LLM_API_KEY: ${{ secrets.github }}
           LLM_API_BASE: ${{ secrets.LLM_API_BASE || 'https://api.MiniMax.chat/v1' }}
-          LLM_MODEL: ${{ vars.LLM_MODEL || 'MiniMax-M2.5' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || 'MiniMax-M4' }}
+          LLM_FALLBACK_MODEL: ${{ vars.LLM_FALLBACK_MODEL || 'MiniMax-M2.5' }}
+          LLM_EFFORT: ${{ vars.LLM_EFFORT || 'medium' }}
+          LLM_TIMEOUT: "300"
           FORCE_REGENERATE: ${{ inputs.force_regenerate && '1' || '' }}
           TARGET_DATE: ${{ inputs.target_date }}
           EARLIEST_HHMM: "06:30"
