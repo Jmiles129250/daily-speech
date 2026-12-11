@@ -12,7 +12,8 @@ No LLM calls. Everything is derived from the text itself:
   topics  <- top keyword hits against tags.TOPIC_KEYWORDS
 
 Existing date/title/collection are preserved; only the new keys are added.
-Run with --dry-run to see the distribution without touching files.
+Run with --dry-run to see the distribution without touching files, or
+--force-bucket to re-detect the era pool of speeches that already have one.
 """
 from __future__ import annotations
 
@@ -71,6 +72,11 @@ def detect_bucket(title: str, body: str) -> str:
             return "西方古典与思想史"
         return "西方近现代"
 
+    # Title first: it almost always names the protagonist, and the body often
+    # mentions other eras in passing (a Cao Cao speech quoting the Shiji).
+    for name, kws in DYNASTY_RULES:
+        if any(k in title for k in kws):
+            return name
     for name, kws in DYNASTY_RULES:
         if any(k in head for k in kws):
             return name
@@ -133,6 +139,7 @@ def detect_topics(title: str, body: str) -> list:
 
 def main() -> int:
     dry = "--dry-run" in sys.argv
+    force_bucket = "--force-bucket" in sys.argv
     files = sorted(SPEECHES_DIR.glob("*.md"))
     if not files:
         print("[error] no speeches found", file=sys.stderr)
@@ -146,7 +153,7 @@ def main() -> int:
         text = path.read_text(encoding="utf-8")
         meta, body = tags.parse_frontmatter(text)
         title = meta.get("title") or path.stem
-        bucket = meta.get("bucket") or detect_bucket(title, body)
+        bucket = detect_bucket(title, body) if (force_bucket or not meta.get("bucket")) else meta["bucket"]
         people = tags.split_list(meta.get("people", "")) or detect_people(title, body)
         era = meta.get("era") or detect_era(title, body, bucket)
         source = meta.get("source") or detect_source(body)
