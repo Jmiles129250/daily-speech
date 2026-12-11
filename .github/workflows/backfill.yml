@@ -7,6 +7,11 @@ name: Backfill speech fingerprints
 
 on:
   workflow_dispatch:
+    inputs:
+      force_bucket:
+        description: "Re-detect the era pool even for speeches that already have one"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -27,7 +32,7 @@ jobs:
           python-version: "3.11"
 
       - name: Backfill fingerprints
-        run: python scripts/backfill_tags.py
+        run: python scripts/backfill_tags.py ${{ inputs.force_bucket && '--force-bucket' || '' }}
 
       - name: Rebuild index and tags
         run: python scripts/build_index.py
