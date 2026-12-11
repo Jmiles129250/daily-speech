@@ -23,6 +23,9 @@ Environment variables
   LLM_TIMEOUT        (optional) per-request seconds, default 600
   TARGET_DATE        (optional) YYYY-MM-DD, default today (Beijing)
   EARLIEST_HHMM      (optional) scheduled ticks no-op before this, default 06:30
+  PEOPLE_COOLDOWN_DAYS (optional) a protagonist used inside this window is
+                              off-limits; older ones may return with a new
+                              story. Default 60. 0 disables the cooldown.
   FORCE_REGENERATE   (optional) 1/true to overwrite an existing file
 
 GitHub Actions outputs (written to GITHUB_OUTPUT when present):
@@ -54,6 +57,10 @@ LLM_API_PATH = os.environ.get("LLM_API_PATH", "/text/chatcompletion_v2")
 LLM_MODEL = os.environ.get("LLM_MODEL", "MiniMax-M4").strip() or "MiniMax-M4"
 LLM_FALLBACK_MODEL = os.environ.get("LLM_FALLBACK_MODEL", "MiniMax-M2.5").strip()
 LLM_EFFORT = os.environ.get("LLM_EFFORT", "medium").strip()
+try:
+    PEOPLE_COOLDOWN_DAYS = int(os.environ.get("PEOPLE_COOLDOWN_DAYS", "60"))
+except ValueError:
+    PEOPLE_COOLDOWN_DAYS = 60
 try:
     LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "600"))
 except ValueError:
@@ -410,42 +417,74 @@ def pick_bucket(history: list) -> str:
 
 
 def build_user_prompt(date_str: str, bucket: str, history: list,
-                      ban_people: set, ban_titles: list) -> str:
-    used = {}
-    for e in history:
-        for p in e.get("people") or []:
-            used.setdefault(e.get("bucket", "其他"), set()).add(p)
-    used_lines = []
-    for name in BUCKET_NAMES + ["其他"]:
-        if name in used:
-            used_lines.append(f"{name}: " + "、".join(sorted(used[name])))
-    used_block = "\n".join(used_lines) if used_lines else "(暂无)"
+                      ban_people: set, ban_titles: list,
+                      cooldown_days: int = 60) -> str:
+    """
+    cooldown_days: a protagonist used inside this window is off-limits. Older
+    ones may come back, but only with a story we have not told yet, so we list
+    the stories already told about them.
+    """
+    try:
+        today = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        today = datetime.now(BEIJING_TZ).date()
+    cutoff = (today - timedelta(days=cooldown_days)).isoformat() if cooldown_days > 0 else ""
 
-    recent = history[-30:]
+    recent_by_bucket = {}
+    old_events = {}
+    for e in history:
+        b = e.get("bucket") or "其他"
+        d = e.get("date", "")
+        for p in e.get("people") or []:
+            if cutoff and d >= cutoff:
+                recent_by_bucket.setdefault(b, set()).add(p)
+            else:
+                old_events.setdefault(p, []).append((d, e.get("title", "")))
+
     recent_lines = []
-    for e in recent:
-        t = "、".join(e.get("topics") or []) or "-"
-        recent_lines.append(f"{e['date']} {t} / {e.get('era') or '-'}")
+    for name in BUCKET_NAMES + ["其他"]:
+        if name in recent_by_bucket:
+            recent_lines.append(name + ": " + "、".join(sorted(recent_by_bucket[name])))
     recent_block = "\n".join(recent_lines) if recent_lines else "(暂无)"
+
+    old_lines = []
+    for p, evs in sorted(old_events.items()):
+        evs = sorted(evs, reverse=True)[:2]
+        old_lines.append(p + "（" + "；".join(d + "《" + t + "》" for d, t in evs) + "）")
+    old_block = "\n".join(old_lines[:40]) if old_lines else "(暂无)"
+
+    recent30_lines = []
+    for e in history[-30:]:
+        t = "、".join(e.get("topics") or []) or "-"
+        recent30_lines.append(e["date"] + " " + t + " / " + (e.get("era") or "-"))
+    recent30_block = "\n".join(recent30_lines) if recent30_lines else "(暂无)"
 
     extra = []
     if ban_people:
         extra.append("人物: " + "、".join(sorted(ban_people)))
     if ban_titles:
-        extra.append("标题不得与以下近似: " + "、".join(f"《{t}》" for t in ban_titles))
+        extra.append("标题不得与以下近似: " + "、".join("《" + t + "》" for t in ban_titles))
     extra_block = ("\n【本次额外禁用】\n" + "\n".join(extra)) if extra else ""
 
+    if cooldown_days > 0:
+        cooldown_note = "最近 %d 天讲过的主角 — 本次请避开" % cooldown_days
+    else:
+        cooldown_note = "最近讲过的主角 — 本次请避开"
+
     return (
-        f"今天是 {date_str} (北京时间)。\n\n"
-        f"【本次素材范围】\n{BUCKET_HINTS[bucket]}\n\n"
-        f"【已经讲过的主角 — 本次绝对不能重复】\n{used_block}\n\n"
-        f"【最近 30 篇的主题与年代 — 尽量避开】\n{recent_block}\n"
-        f"{extra_block}\n\n"
+        "今天是 " + date_str + " (北京时间)。\n\n"
+        "【本次素材范围】\n" + BUCKET_HINTS[bucket] + "\n\n"
+        "【" + cooldown_note + "】\n" + recent_block + "\n\n"
+        "【更早讲过的主角 — 可以再用,但必须换一件没讲过的事】\n" + old_block + "\n\n"
+        "【最近 30 篇的主题与年代 — 尽量避开】\n" + recent30_block + "\n"
+        + extra_block + "\n\n"
         "硬性要求:\n"
-        "1. 主角必须是历史上真实存在的人物,且不在上面 已经讲过的主角 清单里。\n"
-        "2. 事件必须具体(年份/地点/决定),必须真实可考,不能杜撰人名、事件、年份。\n"
-        "3. 主题从词表里选 1-3 个,尽量避开最近 30 篇用过的。\n"
-        "4. 标题要具体,不要空泛格言。\n"
+        "1. 主角必须是历史上真实存在的人物。避开上面 最近讲过的主角 清单。\n"
+        "2. 如果你想用 更早讲过的主角 里的人物,必须讲他身上另一件没讲过的事,"
+        "不能是上面列出的那些事件。\n"
+        "3. 事件必须具体(年份/地点/决定),必须真实可考,不能杜撰人名、事件、年份。\n"
+        "4. 主题从词表里选 1-3 个,尽量避开最近 30 篇用过的。\n"
+        "5. 标题要具体,不要空泛格言。\n"
         "请直接输出标题、正文与 META 行,不要任何额外说明。"
     )
 
@@ -470,11 +509,12 @@ def length_fix_prompt(current: str, actual_len: int) -> str:
 # --- Drafting ----------------------------------------------------------------
 
 def draft_once(date_str: str, bucket: str, history: list,
-               ban_people: set, ban_titles: list) -> tuple:
+               ban_people: set, ban_titles: list, cooldown_days: int = 60) -> tuple:
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": build_user_prompt(date_str, bucket, history,
-                                                      ban_people, ban_titles)},
+                                                      ban_people, ban_titles,
+                                                      cooldown_days)},
     ]
     raw = call_llm(messages, temperature=0.9)
     text, meta_raw = parse_meta(raw)
@@ -574,8 +614,10 @@ def main() -> int:
     cjk_len = 0
 
     for attempt in range(MAX_DRAFT_ATTEMPTS):
-        title, body, meta, cjk_len = draft_once(date_str, bucket, history, ban_people, ban_titles)
-        conflicts = tags.find_conflicts(meta, title, body, history)
+        title, body, meta, cjk_len = draft_once(date_str, bucket, history, ban_people,
+                                                ban_titles, PEOPLE_COOLDOWN_DAYS)
+        conflicts = tags.find_conflicts(meta, title, body, history,
+                                        cooldown_days=PEOPLE_COOLDOWN_DAYS, today=date_str)
         for s in conflicts["soft"]:
             print(f"[gen] soft: {s}")
         if not conflicts["hard"]:
@@ -592,7 +634,7 @@ def main() -> int:
             if t and t not in ban_titles and len(ban_titles) < 6:
                 if tags.jaccard(tags.bigrams(title), tags.bigrams(t)) >= tags.TITLE_HARD:
                     ban_titles.append(t)
-        if any("主角撞车" in h for h in conflicts["hard"]):
+        if any("主角" in h for h in conflicts["hard"]):
             used_buckets = {e.get("bucket") for e in history}
             for name in BUCKET_NAMES:
                 if name != bucket and name not in used_buckets:
