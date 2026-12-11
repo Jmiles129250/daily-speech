@@ -57,7 +57,7 @@ LLM_EFFORT = os.environ.get("LLM_EFFORT", "medium").strip()
 try:
     LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "600"))
 except ValueError:
-    LLM_TIMEOUT = 300
+    LLM_TIMEOUT = 600
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 
