@@ -50,8 +50,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # Always start from the latest main; if the previous run's commit
-          # is stale, this refreshes it before we generate.
+          # ref: main is load-bearing. Without it checkout pins github.sha —
+          # the commit that existed when the run was *created*. A tick that
+          # waited in the concurrency queue (or was delayed by the scheduler)
+          # then starts from a stale tree and its push fails as non-fast-forward,
+          # throwing away a perfectly good speech.
+          ref: main
           fetch-depth: 0
 
       - name: Setup Python
@@ -76,6 +80,13 @@ jobs:
       - name: Build index
         if: steps.gen.outputs.generated == 'true'
         run: python scripts/build_index.py
+
+      - name: Rebase onto latest main
+        if: steps.gen.outputs.generated == 'true'
+        run: |
+          # Belt and braces: if main moved while this job was running, rebase
+          # so the commit below can fast-forward instead of failing.
+          git pull --rebase --autostash origin main
 
       - name: Commit speech files
         if: steps.gen.outputs.generated == 'true'
