@@ -2,18 +2,46 @@ name: Generate Daily Speech
 
 on:
   schedule:
-    # 22:30 UTC = 06:30 Beijing (Asia/Shanghai, UTC+8)
-    - cron: "30 22 * * *"
+    # Hourly tick, deliberately off the top of the hour.
+    #
+    # GitHub's cron is best-effort and for this repo it has been firing 1-23h
+    # late (median 2h, mean 3.2h over 205 runs; only 7% landed within 30 min).
+    # A single daily tick therefore arrived anywhere between 06:30 and the
+    # next morning. Ticking every hour makes the *landing* times dense: whatever
+    # the delay is, some tick lands shortly after 06:30 Beijing.
+    #
+    # scripts/generate_speech.py decides what to do with each tick:
+    #   - scheduled tick before 06:30 Beijing  -> no-op
+    #   - today's speech already exists        -> no-op (no duplicate push)
+    #   - otherwise                            -> generate + commit + push + deploy
+    # A failed tick is simply retried by the next one, so a bad LLM response
+    # no longer costs a whole day.
+    - cron: "5 * * * *"
   workflow_dispatch:
     inputs:
       force_regenerate:
-        description: "Force-overwrite today's speech (skips the idempotent skip)"
+        description: "Force-overwrite the target date's speech"
         type: boolean
         default: false
+      target_date:
+        description: "Optional YYYY-MM-DD (default: today, Beijing). Use for backfill."
+        type: string
+        default: ""
+      notify:
+        description: "Push to WeChat after generating"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
   actions: write
+
+# Never run two generators at once; a late tick waits instead of racing the
+# commit step. cancel-in-progress stays false so an in-flight generation is
+# not thrown away.
+concurrency:
+  group: daily-speech-generate
+  cancel-in-progress: false
 
 jobs:
   generate:
@@ -35,31 +63,37 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Generate today's speech
+        id: gen
         env:
           LLM_API_KEY: ${{ secrets.github }}
           LLM_API_BASE: ${{ secrets.LLM_API_BASE || 'https://api.MiniMax.chat/v1' }}
           LLM_MODEL: ${{ vars.LLM_MODEL || 'MiniMax-M2.5' }}
           FORCE_REGENERATE: ${{ inputs.force_regenerate && '1' || '' }}
+          TARGET_DATE: ${{ inputs.target_date }}
+          EARLIEST_HHMM: "06:30"
         run: python scripts/generate_speech.py
 
       - name: Build index
+        if: steps.gen.outputs.generated == 'true'
         run: python scripts/build_index.py
 
       - name: Commit speech files
+        if: steps.gen.outputs.generated == 'true'
         uses: stefanzweifel/git-auto-commit-action@v5
         with:
           file_pattern: "speeches/**"
-          commit_message: "speech: ${{ github.event.head_commit.message }}"
+          commit_message: "speech: ${{ steps.gen.outputs.target_date }}"
 
       - name: Notify WeChat (Server 酱 or WeCom bot)
-        if: always() && success()
+        if: steps.gen.outputs.generated == 'true' && (github.event_name == 'schedule' || inputs.notify)
         env:
           WECHAT_SENDKEY: ${{ secrets.WECHAT_SENDKEY }}
           WECHAT_WEBHOOK: ${{ secrets.WECHAT_WEBHOOK }}
+          TARGET_DATE: ${{ steps.gen.outputs.target_date }}
         run: python scripts/notify.py
 
       - name: Trigger Pages deploy
-        if: success()
+        if: steps.gen.outputs.generated == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -81,4 +115,3 @@ jobs:
             exit 1
           fi
           echo "deploy workflow dispatched (HTTP 204)"
-
