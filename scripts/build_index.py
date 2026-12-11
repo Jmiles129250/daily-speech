@@ -124,6 +124,14 @@ def main() -> int:
     INDEX_FILE.write_text(serialized, encoding="utf-8")
     MANIFEST_FILE.write_text(serialized, encoding="utf-8")
     print(f"[ok] wrote {len(entries)} entries to index.json and manifest.json")
+
+    # Structured fingerprints for de-duplication (speeches/tags.json).
+    try:
+        import tags  # same directory
+        tags.write_tags(SPEECHES_DIR, tags.scan_speeches(SPEECHES_DIR))
+        print("[ok] wrote speeches/tags.json")
+    except Exception as exc:  # never let the site build fail over a tag
+        print(f"[warn] tags.json not written: {exc}", file=sys.stderr)
     return 0
 
 
