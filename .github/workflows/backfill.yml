@@ -1,0 +1,39 @@
+name: Backfill speech fingerprints
+
+# One-off: give every existing speech a structured fingerprint
+# (bucket / people / event / era / source / topics) using heuristics only,
+# no LLM calls, then rebuild index.json / manifest.json / tags.json.
+# Safe to re-run: it only rewrites frontmatter, never the body.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Backfill fingerprints
+        run: python scripts/backfill_tags.py
+
+      - name: Rebuild index and tags
+        run: python scripts/build_index.py
+
+      - name: Commit
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          file_pattern: "speeches/**"
+          commit_message: "chore: backfill speech fingerprints for de-duplication"
