@@ -159,8 +159,17 @@ def main() -> int:
     if not entries:
         print("[notify] manifest is empty", file=sys.stderr)
         return 1
-    # Pick the most recent entry (manifest is sorted desc by date)
+    # Pick the entry for TARGET_DATE when given (backfills / re-runs), otherwise
+    # the most recent one (manifest is sorted desc by date).
+    target_date = os.environ.get("TARGET_DATE", "").strip()
     today = entries[0]
+    if target_date:
+        match = next((e for e in entries if e.get("date") == target_date), None)
+        if match is not None:
+            today = match
+        else:
+            print(f"[notify] no manifest entry for {target_date}; falling back to newest",
+                  file=sys.stderr)
     info = fetch_speech_body(today.get("file", ""))
     if not info:
         print(f"[notify] speech file not found: {today.get('file')}", file=sys.stderr)
