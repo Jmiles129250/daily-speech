@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 # --- Controlled vocabulary --------------------------------------------------
@@ -223,25 +224,45 @@ class Similarity:
 
 TITLE_HARD = 0.45   # title bigram Jaccard: same story, reworded
 BODY_HARD = 0.10    # body bigram Jaccard: same story told twice
+EVENT_HARD = 0.45   # event-text Jaccard: same protagonist, same event
 
 
-def find_conflicts(meta: dict, title: str, body: str, history: list) -> dict:
+def find_conflicts(meta: dict, title: str, body: str, history: list,
+                   cooldown_days: int = 60, today=None) -> dict:
     """
     Returns {"hard": [...], "soft": [...]}, each item a short readable string.
+
+    The rule is about STORIES, not people: a protagonist may come back with a
+    different story once the cooldown has passed. What is never allowed is the
+    same story told twice.
 
     hard -> the draft must be regenerated with these explicitly banned
     soft -> acceptable, worth logging
     """
     hard, soft = [], []
     sim = Similarity(history)
-
     people = set(meta.get("people") or [])
-    for e in history:
-        clash = people & set(e.get("people") or [])
-        if clash:
-            hard.append("主角撞车: %s 已在 %s《%s》讲过" % (sorted(clash), e["date"], e["title"]))
-            break
 
+    cutoff = ""
+    if cooldown_days and cooldown_days > 0:
+        if today is None:
+            base = datetime.now(timezone(timedelta(hours=8))).date()
+        elif isinstance(today, str):
+            base = datetime.strptime(today, "%Y-%m-%d").date()
+        else:
+            base = today
+        cutoff = (base - timedelta(days=cooldown_days)).isoformat()
+
+    # 1. protagonist cooldown — the same person too soon, whatever the story
+    if cutoff:
+        for e in history:
+            clash = people & set(e.get("people") or [])
+            if clash and e.get("date", "") >= cutoff:
+                hard.append("主角冷却期内重复(%d天): %s 已在 %s《%s》讲过"
+                            % (cooldown_days, sorted(clash), e["date"], e["title"]))
+                break
+
+    # 2. the same story, whoever tells it
     ts, te = sim.best_title(title, TITLE_HARD)
     if te is not None:
         hard.append("标题过近 (%.2f): %s《%s》" % (ts, te["date"], te["title"]))
@@ -249,6 +270,18 @@ def find_conflicts(meta: dict, title: str, body: str, history: list) -> dict:
     bs, be = sim.best_body(body, BODY_HARD)
     if be is not None:
         hard.append("正文过近 (%.2f): %s《%s》" % (bs, be["date"], be["title"]))
+
+    # 3. same protagonist, same event (the thing we actually care about)
+    event = (meta.get("event") or "").strip()
+    if event and people:
+        cand = bigrams(event)
+        for e in history:
+            if people & set(e.get("people") or []):
+                other = (e.get("event") or e.get("title") or "").strip()
+                s = jaccard(cand, bigrams(other))
+                if s >= EVENT_HARD:
+                    hard.append("同一主角的同一事件 (%.2f): %s《%s》" % (s, e["date"], e["title"]))
+                    break
 
     topics = set(meta.get("topics") or [])
     for e in history[-30:]:
