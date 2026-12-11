@@ -11,6 +11,14 @@ Environment variables:
   LLM_API_PATH  (optional) - path appended to LLM_API_BASE; default /text/chatcompletion_v2
                               (MiniMax uses a different path than OpenAI's /chat/completions)
   LLM_MODEL     (optional) - model name, default MiniMax-M2.5
+  TARGET_DATE   (optional) - YYYY-MM-DD to generate; default = today (Beijing)
+  EARLIEST_HHMM (optional) - for *scheduled* runs, do nothing before this
+                              Beijing wall-clock time. Default 06:30.
+  FORCE_REGENERATE (optional) - "1"/"true" to overwrite an existing file
+
+GitHub Actions outputs (written to $GITHUB_OUTPUT when present):
+  generated   - "true" if a speech file was written, "false" if the run was a no-op
+  target_date - the date this run was responsible for
 """
 from __future__ import annotations
 
@@ -164,7 +172,12 @@ def extract_title_and_body(raw: str) -> tuple[str, str]:
     return title, body
 
 
-def call_llm(messages: list[dict], temperature: float = 0.9) -> str:
+# HTTP statuses worth retrying. Anything else (401/402/403/404 ...) is a
+# config or quota problem — retrying only wastes minutes of the hourly budget.
+RETRYABLE_HTTP = {408, 425, 429, 500, 502, 503, 504, 529}
+
+
+def call_llm(messages: list[dict], temperature: float = 0.9, attempts: int = 5) -> str:
     api_key = os.environ.get("LLM_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("LLM_API_KEY is not set")
@@ -187,32 +200,60 @@ def call_llm(messages: list[dict], temperature: float = 0.9) -> str:
         },
     )
     last_err: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             with urlrequest.urlopen(req, timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
+                raw_body = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw_body)
+            # MiniMax occasionally answers 200 with an error-shaped payload
+            # (no "choices"), which used to blow up as
+            # "'NoneType' object is not subscriptable" and kill the whole day.
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not choices:
+                raise RuntimeError(f"LLM response has no choices: {raw_body[:200]}")
+            content = (choices[0].get("message") or {}).get("content")
             if not content:
                 raise RuntimeError("LLM returned empty content")
             return content
         except HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", errors="replace")[:200]
+            except Exception:
+                pass
+            if e.code not in RETRYABLE_HTTP:
+                raise RuntimeError(f"LLM request failed: HTTP {e.code} {detail}") from e
+            last_err = RuntimeError(f"HTTP {e.code} {detail}")
+        except (
+            URLError,
+            TimeoutError,
+            json.JSONDecodeError,
+            RuntimeError,
+            KeyError,
+            IndexError,
+            TypeError,
+            AttributeError,
+        ) as e:
             last_err = e
-            time.sleep(2 * (attempt + 1))
-        except URLError as e:
-            last_err = e
-            time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"LLM request failed: {last_err}")
+        if attempt < attempts - 1:
+            delay = min(60, 5 * (2 ** attempt))
+            print(f"[gen] LLM call failed ({last_err}); retry in {delay}s "
+                  f"({attempt + 1}/{attempts})", flush=True)
+            time.sleep(delay)
+    raise RuntimeError(f"LLM request failed after {attempts} attempts: {last_err}")
 
 
 def build_user_prompt(date_str: str, entries: list[dict]) -> str:
-    # Recent entries come from index.json (already sorted desc by date by
-    # build_index.py). Surface the last 14 days' (date, title, excerpt)
-    # to the model so it can avoid same-person / same-event / same-theme
-    # collisions, not just title-string collisions.
+    # Surface the last 14 days' (date, title, excerpt) to the model so it can
+    # avoid same-person / same-event / same-theme collisions, not just
+    # title-string collisions. Sort explicitly: index.json is written
+    # descending by build_index.py but ascending by append_index_atomically(),
+    # so relying on slice position picked the *oldest* 14 entries.
     forbidden_titles = [e.get("title", "").strip() for e in entries if e.get("title")]
     forbidden_block = ""
     recent_history = []
-    for e in entries[-14:]:
+    recent_entries = sorted(entries, key=lambda e: e.get("date", ""), reverse=True)[:14]
+    for e in recent_entries:
         date = e.get("date", "")
         title = (e.get("title") or "").strip()
         excerpt = (e.get("excerpt") or "").strip()
@@ -343,15 +384,70 @@ def append_index_atomically(date_str: str, title: str, file_rel: str) -> None:
 # --- Main --------------------------------------------------------------------
 
 
+def rel(path: Path) -> str:
+    """Path relative to the repo root when possible, else the plain path."""
+    try:
+        return str(path.relative_to(REPO_ROOT))
+    except ValueError:
+        return str(path)
+
+
+def set_output(name: str, value: str) -> None:
+    """Write a GitHub Actions step output when running inside Actions."""
+    path = os.environ.get("GITHUB_OUTPUT", "").strip()
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(f"{name}={value}\n")
+
+
+def resolve_target_date(now: datetime) -> str:
+    raw = os.environ.get("TARGET_DATE", "").strip()
+    if not raw:
+        return now.strftime("%Y-%m-%d")
+    try:
+        datetime.strptime(raw, "%Y-%m-%d")
+    except ValueError:
+        raise RuntimeError(f"TARGET_DATE must be YYYY-MM-DD, got {raw!r}")
+    return raw
+
+
+def before_earliest(now: datetime) -> bool:
+    spec = os.environ.get("EARLIEST_HHMM", "06:30").strip()
+    m = re.match(r"^(\d{1,2}):(\d{2})$", spec)
+    if not m:
+        print(f"[warn] EARLIEST_HHMM={spec!r} unparseable; time guard disabled")
+        return False
+    return (now.hour, now.minute) < (int(m.group(1)), int(m.group(2)))
+
+
 def main() -> int:
-    date_str = today_str()
+    now = datetime.now(BEIJING_TZ)
+    today = now.strftime("%Y-%m-%d")
+    date_str = resolve_target_date(now)
     out_path = SPEECHES_DIR / f"{date_str}.md"
-    force = os.environ.get("FORCE_REGENERATE", "").strip() in ("1", "true", "yes")
+    force = os.environ.get("FORCE_REGENERATE", "").strip().lower() in ("1", "true", "yes")
+    event = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+
+    set_output("target_date", date_str)
+    print(f"[gen] Beijing now = {now:%Y-%m-%d %H:%M} | target = {date_str} | "
+          f"event = {event or 'local'} | force = {force}")
+
     if out_path.exists() and not force:
-        print(f"[skip] {out_path.relative_to(REPO_ROOT)} already exists for {date_str}")
+        print(f"[skip] {rel(out_path)} already exists for {date_str}")
+        set_output("generated", "false")
         return 0
+
+    # Time guard — scheduled ticks only. A manual dispatch is an explicit
+    # "do it now", and a backfill targets a past date, so neither is gated.
+    if event == "schedule" and date_str == today and before_earliest(now):
+        print(f"[skip] too early — Beijing {now:%H:%M} is before "
+              f"{os.environ.get('EARLIEST_HHMM', '06:30')}; a later tick picks it up")
+        set_output("generated", "false")
+        return 0
+
     if force and out_path.exists():
-        print(f"[force] regenerating {out_path.relative_to(REPO_ROOT)} for {date_str}")
+        print(f"[force] regenerating {rel(out_path)} for {date_str}")
 
     entries = load_index_entries()
 
@@ -374,26 +470,34 @@ def main() -> int:
             {"role": "assistant", "content": raw},
             {"role": "user", "content": length_fix_prompt(raw, cjk_len)},
         ]
-        raw2 = call_llm(fix_messages, temperature=0.7)
-        raw2 = strip_think_blocks(raw2)
-        title2, body2 = extract_title_and_body(raw2)
-        cjk_len2 = count_cjk(body2)
-        print(f"[gen] retry CJK length = {cjk_len2}")
-        if MIN_CHARS <= cjk_len2 <= MAX_CHARS:
-            title, body, cjk_len = title2, body2, cjk_len2
-        else:
-            # Accept best-effort; we still emit the file so the site isn't empty.
-            # Prefer the closer one.
-            if abs(cjk_len2 - (MIN_CHARS + MAX_CHARS) / 2) < abs(
-                cjk_len - (MIN_CHARS + MAX_CHARS) / 2
-            ):
+        try:
+            raw2 = call_llm(fix_messages, temperature=0.7)
+        except Exception as e:
+            # Don't lose a whole day because the *polish* call failed —
+            # keep the first draft and let it ship.
+            print(f"[gen] length-fix call failed ({e}); keeping first draft")
+            raw2 = None
+        if raw2 is not None:
+            raw2 = strip_think_blocks(raw2)
+            title2, body2 = extract_title_and_body(raw2)
+            cjk_len2 = count_cjk(body2)
+            print(f"[gen] retry CJK length = {cjk_len2}")
+            if MIN_CHARS <= cjk_len2 <= MAX_CHARS:
                 title, body, cjk_len = title2, body2, cjk_len2
-            print(f"[gen] warning: final CJK length {cjk_len} outside [{MIN_CHARS},{MAX_CHARS}]")
+            else:
+                # Accept best-effort; we still emit the file so the site isn't empty.
+                # Prefer the closer one.
+                if abs(cjk_len2 - (MIN_CHARS + MAX_CHARS) / 2) < abs(
+                    cjk_len - (MIN_CHARS + MAX_CHARS) / 2
+                ):
+                    title, body, cjk_len = title2, body2, cjk_len2
+                print(f"[gen] warning: final CJK length {cjk_len} outside [{MIN_CHARS},{MAX_CHARS}]")
 
     file_rel = f"speeches/{date_str}.md"
     write_speech_file(date_str, title, body)
     append_index_atomically(date_str, title, file_rel)
     print(f"[ok] wrote {file_rel} title={title!r} cjk={cjk_len}")
+    set_output("generated", "true")
     return 0
 
 
