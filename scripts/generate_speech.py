@@ -20,7 +20,7 @@ Environment variables
   LLM_MODEL          (optional) default MiniMax-M4
   LLM_FALLBACK_MODEL (optional) default MiniMax-M2.5
   LLM_EFFORT         (optional) reasoning effort for M4: low|medium|high|xhigh|max
-  LLM_TIMEOUT        (optional) per-request seconds, default 300
+  LLM_TIMEOUT        (optional) per-request seconds, default 600
   TARGET_DATE        (optional) YYYY-MM-DD, default today (Beijing)
   EARLIEST_HHMM      (optional) scheduled ticks no-op before this, default 06:30
   FORCE_REGENERATE   (optional) 1/true to overwrite an existing file
@@ -55,7 +55,7 @@ LLM_MODEL = os.environ.get("LLM_MODEL", "MiniMax-M4").strip() or "MiniMax-M4"
 LLM_FALLBACK_MODEL = os.environ.get("LLM_FALLBACK_MODEL", "MiniMax-M2.5").strip()
 LLM_EFFORT = os.environ.get("LLM_EFFORT", "medium").strip()
 try:
-    LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "300"))
+    LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "600"))
 except ValueError:
     LLM_TIMEOUT = 300
 
