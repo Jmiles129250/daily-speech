@@ -400,20 +400,39 @@ def call_llm(messages: list, temperature: float = 0.9, attempts: int = 4) -> str
 
 # --- Prompt ------------------------------------------------------------------
 
-def pick_bucket(history: list) -> str:
+STATE_FILE = SPEECHES_DIR / "state.json"
+
+
+def load_state() -> dict:
+    """Bucket rotation state: which era pool was used last, by run sequence."""
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("buckets"), dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"seq": 0, "buckets": {}}
+
+
+def save_state(state: dict, bucket: str) -> None:
+    state["seq"] = int(state.get("seq", 0)) + 1
+    state.setdefault("buckets", {})[bucket] = state["seq"]
+    STATE_FILE.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def pick_bucket(state: dict) -> str:
     """
-    Least-recently-used era pool. The frontmatter bucket field IS the state,
-    so no separate state file is needed and it self-corrects after a backfill.
+    Least-recently-used era pool.
+
+    Ordering is by run sequence, NOT by speech date: back-filled speeches
+    carry old dates, and a date-based LRU kept re-picking whichever pool
+    happened to have the oldest newest entry.
     """
-    last_used = {name: "" for name in BUCKET_NAMES}
-    for e in history:
-        b = e.get("bucket", "")
-        if b in last_used:
-            d = e.get("date", "")
-            if d > last_used[b]:
-                last_used[b] = d
-    order = sorted(BUCKET_NAMES, key=lambda n: (last_used[n] == "", last_used[n]))
-    return order[0]
+    used = state.get("buckets") or {}
+    return sorted(BUCKET_NAMES, key=lambda n: (used.get(n, -1), BUCKET_NAMES.index(n)))[0]
 
 
 def build_user_prompt(date_str: str, bucket: str, history: list,
@@ -602,7 +621,8 @@ def main() -> int:
         print(f"[force] regenerating {rel(out_path)} for {date_str}")
 
     history = [e for e in tags.load_history(SPEECHES_DIR) if e.get("date") != date_str]
-    bucket = pick_bucket(history)
+    state = load_state()
+    bucket = pick_bucket(state)
     print(f"[gen] bucket = {bucket} (least recently used of {len(BUCKET_NAMES)})")
     print(f"[gen] history = {len(history)} speeches, "
           f"{len({p for e in history for p in (e.get('people') or [])})} distinct protagonists")
@@ -644,6 +664,7 @@ def main() -> int:
 
     file_rel = f"speeches/{date_str}.md"
     write_speech_file(date_str, title, body, meta, bucket)
+    save_state(state, bucket)
     print(f"[ok] wrote {file_rel} title={title!r} cjk={cjk_len}")
     print(f"[ok] bucket={bucket} people={meta.get('people')} era={meta.get('era')!r} "
           f"source={meta.get('source')!r} topics={meta.get('topics')}")
