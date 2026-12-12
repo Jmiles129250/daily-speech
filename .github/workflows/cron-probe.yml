@@ -1,0 +1,18 @@
+name: Cron probe
+
+# TEMPORARY diagnostic. The hourly tick in daily.yml has not fired once in the
+# 13 hours since the cron was changed to "5 * * * *". This probe ticks every
+# 10 minutes so we can tell a badly delayed scheduler from a dead one.
+# Delete this file once the question is answered.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report
+        run: echo "probe fired at $(date -u +%FT%TZ) (event=$GITHUB_EVENT_NAME)"
